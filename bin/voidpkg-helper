@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Privileged XBPS helper executed via pkexec for VoidPkg.
+
+Strictly validates subcommands and package names, never invokes a shell,
+streams output line-by-line, and enforces the XBPS self-update rule.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+from typing import List, Sequence
+
+# Strictly whitelisted subcommands
+ALLOWED_SUBCOMMANDS = frozenset(
+    {
+        "sync",
+        "install",
+        "reinstall",
+        "remove",
+        "remove-recursive",
+        "upgrade",
+        "clean-orphans",
+        "clean-cache",
+        "hold",
+        "unhold",
+        "pkgdb-check",
+        "reconfigure",
+    }
+)
+
+# Subcommands that require one or more validated package names
+REQUIRES_PACKAGES = frozenset(
+    {
+        "install",
+        "reinstall",
+        "remove",
+        "remove-recursive",
+        "hold",
+        "unhold",
+    }
+)
+
+# Strict XBPS package name pattern: rejects flags, spaces, shell metacharacters, paths
+VALID_PKGNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+@~-]{0,127}$")
+FORBIDDEN_CHARS_RE = re.compile(r"[;&|$`()<>\\\'\"*?\[\]{}!#\s/]")
+
+
+def validate_package_name(name: str) -> str:
+    """Validate a single package name and raise ValueError on any suspicious input."""
+    if not name or name.startswith("-") or ".." in name:
+        raise ValueError(f"Invalid package name: {name!r}")
+    if FORBIDDEN_CHARS_RE.search(name):
+        raise ValueError(f"Disallowed characters in package name: {name!r}")
+    if not VALID_PKGNAME_RE.match(name):
+        raise ValueError(f"Package name does not match XBPS format: {name!r}")
+    return name
+
+
+def validate_args(argv: Sequence[str]) -> tuple[str, List[str]]:
+    """Validate CLI arguments and return (subcommand, validated_packages)."""
+    if len(argv) < 1:
+        raise ValueError("Missing subcommand.")
+
+    subcmd = argv[0]
+    if subcmd not in ALLOWED_SUBCOMMANDS:
+        raise ValueError(f"Unsupported subcommand: {subcmd!r}")
+
+    raw_pkgs = list(argv[1:])
+    if subcmd in REQUIRES_PACKAGES:
+        if not raw_pkgs:
+            raise ValueError(f"Subcommand '{subcmd}' requires at least one package name.")
+        pkgs = [validate_package_name(p) for p in raw_pkgs]
+    else:
+        if raw_pkgs:
+            raise ValueError(f"Subcommand '{subcmd}' does not accept extra arguments.")
+        pkgs = []
+
+    return subcmd, pkgs
+
+
+def _find_xbps_bin(name: str) -> str:
+    path = shutil.which(name)
+    if not path:
+        # Void Linux standard paths
+        for prefix in ("/usr/bin", "/bin", "/usr/sbin", "/sbin"):
+            candidate = os.path.join(prefix, name)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+        raise FileNotFoundError(f"Required XBPS binary not found: {name}")
+    return path
+
+
+def _run_stream(cmd: List[str]) -> int:
+    """Execute a command directly (shell=False) and stream stdout/stderr line-by-line."""
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    env["XBPS_ARCH"] = env.get("XBPS_ARCH", "")
+    if not env["XBPS_ARCH"]:
+        env.pop("XBPS_ARCH", None)
+
+    print(f"$ {' '.join(cmd)}", flush=True)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        shell=False,
+        env=env,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+    return proc.wait()
+
+
+def _detect_xbps_self_update(xbps_install: str) -> bool:
+    """Return True if `xbps` itself is scheduled for update in `xbps-install -un`."""
+    proc = subprocess.run(
+        [xbps_install, "-un"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        shell=False,
+    )
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 2:
+            continue
+        pkgver, action = parts[0], parts[1].lower()
+        idx = pkgver.rfind("-")
+        pkg_name = pkgver[:idx] if idx > 0 else pkgver
+        if pkg_name == "xbps" and action in ("update", "upgrade"):
+            return True
+    return False
+
+
+def execute(subcmd: str, pkgs: List[str]) -> int:
+    """Execute the validated subcommand with XBPS tools."""
+    xbps_install = _find_xbps_bin("xbps-install")
+    xbps_remove = _find_xbps_bin("xbps-remove")
+    xbps_pkgdb = _find_xbps_bin("xbps-pkgdb")
+    xbps_reconfigure = _find_xbps_bin("xbps-reconfigure")
+
+    if subcmd == "sync":
+        return _run_stream([xbps_install, "-S"])
+
+    if subcmd == "install":
+        return _run_stream([xbps_install, "-y", "--", *pkgs])
+
+    if subcmd == "reinstall":
+        return _run_stream([xbps_install, "-yf", "--", *pkgs])
+
+    if subcmd == "remove":
+        return _run_stream([xbps_remove, "-y", "--", *pkgs])
+
+    if subcmd == "remove-recursive":
+        return _run_stream([xbps_remove, "-Ry", "--", *pkgs])
+
+    if subcmd == "upgrade":
+        # Sync repositories first so self-update detection reflects latest repo index
+        rc = _run_stream([xbps_install, "-S"])
+        if rc != 0:
+            return rc
+
+        # XBPS Self-Update Rule: upgrade xbps first if it is in the update list
+        if _detect_xbps_self_update(xbps_install):
+            print(
+                "[VoidPkg] XBPS update detected. Upgrading xbps before full system upgrade...",
+                flush=True,
+            )
+            rc = _run_stream([xbps_install, "-yu", "xbps"])
+            if rc != 0:
+                return rc
+
+        return _run_stream([xbps_install, "-Suy"])
+
+    if subcmd == "clean-orphans":
+        return _run_stream([xbps_remove, "-oy"])
+
+    if subcmd == "clean-cache":
+        return _run_stream([xbps_remove, "-O"])
+
+    if subcmd == "hold":
+        return _run_stream([xbps_pkgdb, "-m", "hold", "--", *pkgs])
+
+    if subcmd == "unhold":
+        return _run_stream([xbps_pkgdb, "-m", "unhold", "--", *pkgs])
+
+    if subcmd == "pkgdb-check":
+        return _run_stream([xbps_pkgdb, "-a"])
+
+    if subcmd == "reconfigure":
+        return _run_stream([xbps_reconfigure, "-a"])
+
+    raise ValueError(f"Unhandled subcommand: {subcmd!r}")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    try:
+        subcmd, pkgs = validate_args(args)
+    except ValueError as exc:
+        print(f"[VoidPkg Helper Error] {exc}", file=sys.stderr, flush=True)
+        return 2
+
+    try:
+        return execute(subcmd, pkgs)
+    except FileNotFoundError as exc:
+        print(f"[VoidPkg Helper Error] {exc}", file=sys.stderr, flush=True)
+        return 127
+    except KeyboardInterrupt:
+        print("\n[VoidPkg] Operation interrupted.", file=sys.stderr, flush=True)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

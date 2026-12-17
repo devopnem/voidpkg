@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=VoidPkg
+GenericName=XBPS Package Manager
+Comment=Fast, lightweight native XBPS package manager for Void Linux
+Exec=voidpkg
+Icon=system-software-install
+Terminal=false
+Categories=System;PackageManager;GTK;GNOME;
+Keywords=xbps;void;linux;package;manager;software;update;
+StartupNotify=true
+StartupWMClass=io.github.voidpkg.Manager

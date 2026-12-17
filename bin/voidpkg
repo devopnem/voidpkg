@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""Launcher script for VoidPkg."""
+
+from __future__ import annotations
+
+import os
+import sys
+
+# Support both installed layout (/usr/local/share/voidpkg) and local source checkout
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+_CANDIDATE_ROOTS = [
+    os.path.dirname(_SCRIPT_DIR),
+    "/usr/local/share/voidpkg",
+]
+
+for _root in _CANDIDATE_ROOTS:
+    if os.path.isdir(os.path.join(_root, "voidpkg")):
+        if _root not in sys.path:
+            sys.path.insert(0, _root)
+        break
+
+from voidpkg.main import main
+
+if __name__ == "__main__":
+    sys.exit(main())
