@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Set, Tuple
 
 # Valid XBPS package name: starts with alphanumeric, allows . _ + @ ~ -
-# Examples: gtk+3-devel, libstdc++, python3-gobject, g++, xbps
 VALID_PKGNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+@~-]{0,127}$")
 
 # Matches `xbps-query -Rs` lines: [*] pkgver description  OR  [-] pkgver description
@@ -27,6 +27,14 @@ PKGVER_SUFFIX_RE = re.compile(r"-[0-9A-Za-z.+~]+_\d+$")
 
 # Matches human-readable byte sizes such as "45MB", "12.5 KiB", "512B"
 SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTPE]?i?B)?\s*$", re.IGNORECASE)
+
+# Matches XBPS build-date / install-date strings deterministically across musl/glibc
+# Examples: "2026-12-18 14:22 UTC", "2024-09-05 18:22:10 +0100", "2026-12-18"
+XBPS_DATE_RE = re.compile(
+    r"^\s*(\d{4})-(\d{2})-(\d{2})"
+    r"(?:[T\s]+(\d{2}):(\d{2})(?::(\d{2}))?)?"
+    r"(?:\s*([+-]\d{2}:?\d{2}|[A-Za-z/_-]+))?\s*$"
+)
 
 _SIZE_UNITS = {
     "": 1,
@@ -157,12 +165,7 @@ class PackageDetails:
 
 
 def split_pkgver(pkgver: str) -> Tuple[str, str]:
-    """Split an XBPS pkgver string into (pkgname, version_revision).
-
-    In XBPS, versions never contain hyphens while package names often do
-    (e.g. `gtk+3-devel-3.24.43_1` -> `("gtk+3-devel", "3.24.43_1")`).
-    Splitting on the last hyphen matches libxbps `xbps_pkg_name()`.
-    """
+    """Split an XBPS pkgver string into (pkgname, version_revision)."""
     text = pkgver.strip()
     if not text:
         return "", ""
@@ -177,6 +180,50 @@ def is_valid_pkgname(name: str) -> bool:
     if not name or name.startswith("-") or ".." in name:
         return False
     return bool(VALID_PKGNAME_RE.match(name))
+
+
+def parse_xbps_date(date_str: str) -> int:
+    """Parse an XBPS `build-date` / `install-date` string into a UTC Unix timestamp.
+
+    Returns 0 if the input is empty or cannot be parsed.
+    """
+    text = date_str.strip()
+    if not text:
+        return 0
+    m = XBPS_DATE_RE.match(text)
+    if not m:
+        return 0
+    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    hour = int(m.group(4)) if m.group(4) is not None else 0
+    minute = int(m.group(5)) if m.group(5) is not None else 0
+    second = int(m.group(6)) if m.group(6) is not None else 0
+    tz_token = m.group(7) or ""
+
+    tz = timezone.utc
+    if tz_token and tz_token[0] in ("+", "-"):
+        clean = tz_token.replace(":", "")
+        if len(clean) == 5 and clean[1:].isdigit():
+            sign = 1 if clean[0] == "+" else -1
+            off_h = int(clean[1:3])
+            off_m = int(clean[3:5])
+            tz = timezone(timedelta(minutes=sign * (off_h * 60 + off_m)))
+
+    try:
+        dt = datetime(year, month, day, hour, minute, second, tzinfo=tz)
+    except ValueError:
+        return 0
+    return int(dt.timestamp())
+
+
+def format_short_date(date_str: str) -> str:
+    """Extract a compact YYYY-MM-DD display date from an XBPS date string."""
+    text = date_str.strip()
+    if not text:
+        return ""
+    m = XBPS_DATE_RE.match(text)
+    if not m:
+        return text[:10]
+    return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
 
 
 def parse_size_to_bytes(value: str) -> int:
@@ -245,7 +292,6 @@ def parse_pkgver_lines(output: str) -> Set[str]:
         token = line.strip()
         if not token:
             continue
-        # Some callers or edge cases might include whitespace; take first field
         first = token.split()[0]
         name, _ = split_pkgver(first)
         if name:
@@ -281,13 +327,7 @@ def parse_dry_run(
     output: str,
     installed_versions: Optional[Dict[str, str]] = None,
 ) -> DryRunSummary:
-    """Parse `xbps-install -un`, `xbps-install -n ...`, or `xbps-remove -n ...` output.
-
-    Standard XBPS dry-run line format:
-        <pkgver> <action> <arch> <repository> <installed_size> <download_size>
-    Example:
-        gtk+3-devel-3.24.43_1 update x86_64-musl https://repo-default.voidlinux.org/current/musl 18432100 3214500
-    """
+    """Parse `xbps-install -un`, `xbps-install -n ...`, or `xbps-remove -n ...` output."""
     summary = DryRunSummary(raw_output=output)
     known_actions = {
         "install",
@@ -414,10 +454,8 @@ def parse_dependency_list(output: str) -> List[Tuple[str, str]]:
         spec = line.strip()
         if not spec:
             continue
-        # Strip version comparator (>=, <=, >, <, =, !=)
         stripped = DEP_COMP_RE.sub("", spec).strip()
         if stripped == spec and PKGVER_SUFFIX_RE.search(spec):
-            # Reverse deps (-X) return full pkgver strings like `gtk+3-devel-3.24.43_1`
             pkg_name, _ = split_pkgver(spec)
         else:
             pkg_name = stripped

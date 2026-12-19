@@ -22,6 +22,7 @@ from voidpkg.parser import (
     RepoCatalogEntry,
     RepoInfo,
     TransactionItem,
+    format_short_date,
     is_valid_pkgname,
     parse_dependency_list,
     parse_dry_run,
@@ -32,6 +33,7 @@ from voidpkg.parser import (
     parse_repo_search,
     parse_repositories,
     parse_updates_dry_run,
+    parse_xbps_date,
 )
 
 
@@ -42,6 +44,7 @@ class CatalogSnapshot:
     packages: List[dict] = field(default_factory=list)
     counts: Dict[str, int] = field(default_factory=dict)
     installed_versions: Dict[str, str] = field(default_factory=dict)
+    update_names: List[str] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
 
 
@@ -133,6 +136,7 @@ class XbpsBackend:
 
         packages: List[dict] = []
         installed_versions: Dict[str, str] = {}
+        update_names: List[str] = []
 
         count_installed = 0
         count_manual = 0
@@ -168,6 +172,7 @@ class XbpsBackend:
                 count_manual += 1
             if update_version:
                 count_updates += 1
+                update_names.append(name)
             if is_orphan:
                 count_orphans += 1
             if is_held:
@@ -199,6 +204,7 @@ class XbpsBackend:
             packages=packages,
             counts=counts,
             installed_versions=installed_versions,
+            update_names=update_names,
             errors=errors,
         )
 
@@ -213,6 +219,38 @@ class XbpsBackend:
             on_complete(snapshot)
 
         threading.Thread(target=_worker, name="voidpkg-catalog", daemon=True).start()
+
+    def fetch_update_dates_async(
+        self,
+        pkg_names: Sequence[str],
+        on_complete: Callable[[Dict[str, Tuple[str, int]]], None],
+    ) -> None:
+        """Concurrently fetch remote `build-date` for upgradable packages only.
+
+        Runs `xbps-query -Rp build-date -- <pkg>` across a bounded worker pool
+        so sorting Updates by latest date never blocks initial startup.
+        """
+        valid_names = [n for n in pkg_names if is_valid_pkgname(n)]
+        if not valid_names:
+            on_complete({})
+            return
+
+        def _fetch_one(pkg: str) -> Tuple[str, str, int]:
+            rc, out, _ = _run_ro(["xbps-query", "-R", "-p", "build-date", pkg], 10.0)
+            if rc != 0:
+                return pkg, "", 0
+            raw = out.strip().splitlines()[0].strip() if out.strip() else ""
+            return pkg, format_short_date(raw), parse_xbps_date(raw)
+
+        def _worker() -> None:
+            dates: Dict[str, Tuple[str, int]] = {}
+            with ThreadPoolExecutor(max_workers=8, thread_name_prefix="xbps-dates") as pool:
+                for pkg, short_date, ts in pool.map(_fetch_one, valid_names):
+                    if short_date or ts:
+                        dates[pkg] = (short_date, ts)
+            on_complete(dates)
+
+        threading.Thread(target=_worker, name="voidpkg-update-dates", daemon=True).start()
 
     def search_remote_async(
         self,
@@ -328,6 +366,8 @@ class XbpsBackend:
                 cmd = ["xbps-remove", "-Rn", "--", *pkgs]
             elif subcmd == "upgrade":
                 cmd = ["xbps-install", "-un"]
+            elif subcmd == "upgrade-pkg":
+                cmd = ["xbps-install", "-un", "--", *pkgs]
             elif subcmd == "clean-orphans":
                 cmd = ["xbps-remove", "-on"]
             else:

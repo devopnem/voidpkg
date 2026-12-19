@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import gi
 
@@ -12,7 +12,12 @@ gi.require_version("Gdk", "4.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
 from voidpkg import APP_NAME, __version__
-from voidpkg.config import DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE
+from voidpkg.config import (
+    DEFAULT_FONT_SIZE,
+    DEFAULT_UPDATES_SORT,
+    MAX_FONT_SIZE,
+    MIN_FONT_SIZE,
+)
 from voidpkg.dialogs import (
     show_confirm_dialog,
     show_dry_run_dialog,
@@ -20,7 +25,7 @@ from voidpkg.dialogs import (
     show_search_install_dialog,
     show_shortcuts_dialog,
 )
-from voidpkg.models import FilterView, PackageItem, QueueAction
+from voidpkg.models import FilterView, PackageItem, QueueAction, UpdateSortOrder
 from voidpkg.parser import DryRunSummary, RepoInfo
 from voidpkg.xbps_backend import CatalogSnapshot, LazyDetailBundle, XbpsBackend
 
@@ -32,6 +37,12 @@ SIDEBAR_ITEMS: List[Tuple[FilterView, str, str]] = [
     (FilterView.ORPHANS, "Orphans", "user-trash-symbolic"),
     (FilterView.HELD, "Held", "changes-prevent-symbolic"),
     (FilterView.QUEUE, "Queue", "view-list-symbolic"),
+]
+
+UPDATES_SORT_CHOICES: List[Tuple[UpdateSortOrder, str]] = [
+    (UpdateSortOrder.LATEST, "Sort: Latest Date"),
+    (UpdateSortOrder.OLDEST, "Sort: Oldest Date"),
+    (UpdateSortOrder.NAME, "Sort: Name (A\u2013Z)"),
 ]
 
 
@@ -51,12 +62,18 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         self._index_by_name: Dict[str, int] = {}
         self._installed_versions: Dict[str, str] = {}
         self._queue: Dict[str, QueueAction] = {}
+        self._selected_updates: Set[str] = set()
+        self._bound_rows: Set[Gtk.Box] = set()
         self._counts: Dict[str, int] = {v.value: 0 for v in FilterView}
 
-        # Filter state
+        # Filter & sort state
         self._active_view: FilterView = FilterView.ALL
         self._search_text: str = ""
         self._search_debounce_id: int = 0
+        self._updates_sort: UpdateSortOrder = UpdateSortOrder(
+            getattr(app, "updates_sort", DEFAULT_UPDATES_SORT)
+        )
+        self._dates_request_seq: int = 0
 
         # Detail pane state
         self._selected_name: Optional[str] = None
@@ -64,10 +81,13 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         self._files_model = Gtk.StringList.new([])
         self._files_filter_text: str = ""
 
-        # Filter pipeline: Gio.ListStore -> Gtk.FilterListModel -> Gtk.SingleSelection
+        # Virtualized pipeline:
+        # Gio.ListStore -> Gtk.FilterListModel -> Gtk.SortListModel -> Gtk.SingleSelection
         self._custom_filter = Gtk.CustomFilter.new(self._filter_func)
         self._filter_model = Gtk.FilterListModel.new(self._store, self._custom_filter)
-        self._selection_model = Gtk.SingleSelection.new(self._filter_model)
+        self._custom_sorter = Gtk.CustomSorter.new(self._sort_func)
+        self._sort_model = Gtk.SortListModel.new(self._filter_model, self._custom_sorter)
+        self._selection_model = Gtk.SingleSelection.new(self._sort_model)
         self._selection_model.set_autoselect(False)
         self._selection_model.set_can_unselect(True)
         self._selection_model.connect("notify::selected-item", self._on_selection_changed)
@@ -296,7 +316,6 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         scrolled.set_child(self._sidebar_list)
         box.append(scrolled)
 
-        # Bottom quick-action footer in sidebar
         footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         footer.set_margin_top(8)
         footer.set_margin_bottom(10)
@@ -324,7 +343,6 @@ class VoidPkgWindow(Adw.ApplicationWindow):
     def _build_main_content(self) -> Gtk.Widget:
         toolbar = Adw.ToolbarView()
 
-        # HeaderBar
         header = Adw.HeaderBar()
 
         toggle_sidebar_btn = Gtk.ToggleButton()
@@ -360,7 +378,6 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         self._loading_spinner.set_visible(False)
         header.pack_start(self._loading_spinner)
 
-        # Center Search Entry
         self._search_entry = Gtk.SearchEntry()
         self._search_entry.set_placeholder_text("Search Void packages (Ctrl+F)…")
         self._search_entry.set_hexpand(True)
@@ -368,7 +385,6 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         self._search_entry.connect("search-changed", self._on_search_changed)
         header.set_title_widget(self._search_entry)
 
-        # Right side of HeaderBar: Maintenance Menu + Font Size + Log Drawer
         menu_btn = Gtk.MenuButton()
         menu_btn.set_icon_name("open-menu-symbolic")
         menu_btn.set_tooltip_text("Maintenance & Tools")
@@ -392,10 +408,8 @@ class VoidPkgWindow(Adw.ApplicationWindow):
 
         toolbar.add_top_bar(header)
 
-        # Root vertical box: main split pane + collapsible bottom log drawer
         root_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
 
-        # Contextual banner bar (Updates / Orphans / Queue)
         self._context_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self._context_bar.add_css_class("context-bar")
         self._context_bar.set_margin_start(12)
@@ -411,27 +425,38 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         self._context_primary_btn.add_css_class("suggested-action")
         self._context_primary_btn.connect("clicked", self._on_context_primary_clicked)
 
+        self._context_select_all_btn = Gtk.Button(label="Select All")
+        self._context_select_all_btn.set_visible(False)
+        self._context_select_all_btn.connect("clicked", self._on_toggle_select_all_updates)
+
+        self._context_upgrade_selected_btn = Gtk.Button(label="Upgrade Selected")
+        self._context_upgrade_selected_btn.add_css_class("suggested-action")
+        self._context_upgrade_selected_btn.set_visible(False)
+        self._context_upgrade_selected_btn.connect(
+            "clicked", lambda _b: self._upgrade_selected_updates()
+        )
+
         self._context_secondary_btn = Gtk.Button(label="Clear Queue")
         self._context_secondary_btn.set_visible(False)
         self._context_secondary_btn.connect("clicked", lambda _b: self._clear_queue())
 
         self._context_bar.append(self._context_label)
+        self._context_bar.append(self._context_select_all_btn)
+        self._context_bar.append(self._context_upgrade_selected_btn)
         self._context_bar.append(self._context_secondary_btn)
         self._context_bar.append(self._context_primary_btn)
         root_vbox.append(self._context_bar)
 
-        # Horizontal Paned: Left virtualized ListView, Right detail pane
         paned = Gtk.Paned.new(Gtk.Orientation.HORIZONTAL)
         paned.set_vexpand(True)
         paned.set_shrink_start_child(False)
         paned.set_shrink_end_child(False)
-        paned.set_position(470)
+        paned.set_position(490)
 
         paned.set_start_child(self._build_package_list_pane())
         paned.set_end_child(self._build_detail_pane())
         root_vbox.append(paned)
 
-        # Collapsible Bottom Operation Log Drawer
         root_vbox.append(self._build_log_drawer())
 
         toolbar.set_content(root_vbox)
@@ -467,7 +492,7 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         vbox.set_size_request(360, -1)
 
-        # Subtle count / filter status strip + quick switch to All Packages when searching
+        # Count / filter status strip + Updates sort dropdown + quick switch to All Repos
         strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         strip.add_css_class("list-header-strip")
         strip.set_margin_start(12)
@@ -481,6 +506,20 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         self._list_status_lbl.add_css_class("dim-label")
         self._list_status_lbl.add_css_class("caption")
 
+        self._updates_sort_dropdown = Gtk.DropDown.new_from_strings(
+            [label for _, label in UPDATES_SORT_CHOICES]
+        )
+        self._updates_sort_dropdown.set_tooltip_text("Sort available updates")
+        initial_idx = next(
+            (i for i, (mode, _) in enumerate(UPDATES_SORT_CHOICES) if mode == self._updates_sort),
+            0,
+        )
+        self._updates_sort_dropdown.set_selected(initial_idx)
+        self._updates_sort_dropdown.connect(
+            "notify::selected", self._on_updates_sort_changed
+        )
+        self._updates_sort_dropdown.set_visible(False)
+
         self._search_all_repos_btn = Gtk.Button(label="Search All Repos")
         self._search_all_repos_btn.add_css_class("flat")
         self._search_all_repos_btn.add_css_class("row-install-btn")
@@ -488,6 +527,7 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         self._search_all_repos_btn.connect("clicked", self._on_switch_to_all_repos)
 
         strip.append(self._list_status_lbl)
+        strip.append(self._updates_sort_dropdown)
         strip.append(self._search_all_repos_btn)
         vbox.append(strip)
 
@@ -495,6 +535,7 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         factory = Gtk.SignalListItemFactory()
         factory.connect("setup", self._on_row_setup)
         factory.connect("bind", self._on_row_bind)
+        factory.connect("unbind", self._on_row_unbind)
 
         self._list_view = Gtk.ListView.new(self._selection_model, factory)
         self._list_view.add_css_class("package-list")
@@ -511,12 +552,25 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         _factory: Gtk.SignalListItemFactory,
         list_item: Gtk.ListItem,
     ) -> None:
+        outer_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        outer_box.add_css_class("pkg-row")
+        outer_box.set_margin_top(6)
+        outer_box.set_margin_bottom(6)
+        outer_box.set_margin_start(10)
+        outer_box.set_margin_end(10)
+
+        select_check = Gtk.CheckButton()
+        select_check.set_valign(Gtk.Align.CENTER)
+        select_check.set_tooltip_text("Select package for batch update")
+        select_check.set_focusable(False)
+        select_check.set_visible(False)
+        select_check.connect(
+            "toggled",
+            lambda chk, ob=outer_box: self._on_update_check_toggled(ob, chk),
+        )
+
         row_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        row_box.add_css_class("pkg-row")
-        row_box.set_margin_top(6)
-        row_box.set_margin_bottom(6)
-        row_box.set_margin_start(10)
-        row_box.set_margin_end(10)
+        row_box.set_hexpand(True)
 
         top_line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
 
@@ -546,9 +600,21 @@ class VoidPkgWindow(Adw.ApplicationWindow):
             lambda _b, rb=row_box: self._on_row_quick_install(rb._pkg_name),  # type: ignore[attr-defined]
         )
 
+        upgrade_btn = Gtk.Button(label="Upgrade")
+        upgrade_btn.set_valign(Gtk.Align.CENTER)
+        upgrade_btn.add_css_class("suggested-action")
+        upgrade_btn.add_css_class("row-install-btn")
+        upgrade_btn.set_tooltip_text("Upgrade this package and its dependencies")
+        upgrade_btn.set_focusable(False)
+        upgrade_btn.connect(
+            "clicked",
+            lambda _b, rb=row_box: self._on_row_quick_upgrade(rb._pkg_name),  # type: ignore[attr-defined]
+        )
+
         top_line.append(name_lbl)
         top_line.append(ver_lbl)
         top_line.append(pill_lbl)
+        top_line.append(upgrade_btn)
         top_line.append(install_btn)
 
         desc_lbl = Gtk.Label()
@@ -560,14 +626,23 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         row_box.append(top_line)
         row_box.append(desc_lbl)
 
-        # Store direct widget references on the box to avoid tree traversal & signal leaks
+        outer_box.append(select_check)
+        outer_box.append(row_box)
+
+        outer_box._pkg_name = ""  # type: ignore[attr-defined]
+        outer_box._item = None  # type: ignore[attr-defined]
+        outer_box._binding = False  # type: ignore[attr-defined]
+        outer_box._select_check = select_check  # type: ignore[attr-defined]
+        outer_box._name_lbl = name_lbl  # type: ignore[attr-defined]
+        outer_box._ver_lbl = ver_lbl  # type: ignore[attr-defined]
+        outer_box._pill_lbl = pill_lbl  # type: ignore[attr-defined]
+        outer_box._install_btn = install_btn  # type: ignore[attr-defined]
+        outer_box._upgrade_btn = upgrade_btn  # type: ignore[attr-defined]
+        outer_box._desc_lbl = desc_lbl  # type: ignore[attr-defined]
+        # Keep quick-action lambdas pointed at outer_box._pkg_name
         row_box._pkg_name = ""  # type: ignore[attr-defined]
-        row_box._name_lbl = name_lbl  # type: ignore[attr-defined]
-        row_box._ver_lbl = ver_lbl  # type: ignore[attr-defined]
-        row_box._pill_lbl = pill_lbl  # type: ignore[attr-defined]
-        row_box._install_btn = install_btn  # type: ignore[attr-defined]
-        row_box._desc_lbl = desc_lbl  # type: ignore[attr-defined]
-        list_item.set_child(row_box)
+        outer_box._inner_box = row_box  # type: ignore[attr-defined]
+        list_item.set_child(outer_box)
 
     def _on_row_bind(
         self,
@@ -578,15 +653,42 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         row_box = list_item.get_child()
         if item is None or row_box is None:
             return
+        row_box._item = item  # type: ignore[attr-defined]
+        self._bound_rows.add(row_box)
+        self._refresh_row_box(row_box, item)
 
+    def _on_row_unbind(
+        self,
+        _factory: Gtk.SignalListItemFactory,
+        list_item: Gtk.ListItem,
+    ) -> None:
+        row_box = list_item.get_child()
+        if row_box is not None:
+            row_box._item = None  # type: ignore[attr-defined]
+            self._bound_rows.discard(row_box)
+
+    def _refresh_row_box(self, row_box: Gtk.Box, item: PackageItem) -> None:
+        row_box._binding = True  # type: ignore[attr-defined]
         row_box._pkg_name = item.name  # type: ignore[attr-defined]
+        row_box._inner_box._pkg_name = item.name  # type: ignore[attr-defined]
         row_box._name_lbl.set_text(item.name)  # type: ignore[attr-defined]
         row_box._ver_lbl.set_text(item.version_display)  # type: ignore[attr-defined]
         row_box._desc_lbl.set_text(item.short_desc)  # type: ignore[attr-defined]
 
+        check: Gtk.CheckButton = row_box._select_check  # type: ignore[attr-defined]
+        show_check = self._active_view == FilterView.UPDATES and item.has_update
+        check.set_visible(show_check)
+        check.set_active(show_check and item.name in self._selected_updates)
+        check.set_sensitive(not self._backend.is_busy)
+        row_box._binding = False  # type: ignore[attr-defined]
+
         install_btn: Gtk.Button = row_box._install_btn  # type: ignore[attr-defined]
         install_btn.set_visible(not item.installed)
         install_btn.set_sensitive(not self._backend.is_busy)
+
+        upgrade_btn: Gtk.Button = row_box._upgrade_btn  # type: ignore[attr-defined]
+        upgrade_btn.set_visible(item.installed and item.has_update)
+        upgrade_btn.set_sensitive(not self._backend.is_busy)
 
         pill: Gtk.Label = row_box._pill_lbl  # type: ignore[attr-defined]
         for cls in (
@@ -618,15 +720,80 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         else:
             pill.set_visible(False)
 
+    def _refresh_all_visible_rows(self) -> None:
+        for row_box in list(self._bound_rows):
+            item = getattr(row_box, "_item", None)
+            if item is not None:
+                self._refresh_row_box(row_box, item)
+
     def _on_row_quick_install(self, pkg_name: str) -> None:
         if not pkg_name or self._backend.is_busy:
             return
         self._install_packages([pkg_name])
 
+    def _on_row_quick_upgrade(self, pkg_name: str) -> None:
+        if not pkg_name or self._backend.is_busy:
+            return
+        self._upgrade_packages([pkg_name])
+
+    def _on_update_check_toggled(
+        self,
+        outer_box: Gtk.Box,
+        check: Gtk.CheckButton,
+    ) -> None:
+        if getattr(outer_box, "_binding", False):
+            return
+        pkg_name = getattr(outer_box, "_pkg_name", "")
+        if not pkg_name:
+            return
+        if check.get_active():
+            self._selected_updates.add(pkg_name)
+        else:
+            self._selected_updates.discard(pkg_name)
+        self._update_badges_and_context()
+
+    def _visible_update_names(self) -> List[str]:
+        if self._active_view != FilterView.UPDATES:
+            return []
+        names: List[str] = []
+        n = self._sort_model.get_n_items()
+        for i in range(n):
+            item: PackageItem = self._sort_model.get_item(i)
+            if item is not None and item.has_update:
+                names.append(item.name)
+        return names
+
+    def _on_toggle_select_all_updates(self, _btn: Gtk.Button) -> None:
+        visible = self._visible_update_names()
+        if not visible:
+            return
+        if all(name in self._selected_updates for name in visible):
+            for name in visible:
+                self._selected_updates.discard(name)
+                self._notify_item_updated(name)
+        else:
+            for name in visible:
+                self._selected_updates.add(name)
+                self._notify_item_updated(name)
+        self._refresh_all_visible_rows()
+        self._update_badges_and_context()
+
+    def _upgrade_selected_updates(self) -> None:
+        pkgs = sorted(
+            name
+            for name in self._selected_updates
+            if name in self._items_by_name and self._items_by_name[name].has_update
+        )
+        if not pkgs or self._backend.is_busy:
+            return
+        self._upgrade_packages(pkgs)
+
     def _on_switch_to_all_repos(self, _btn: Gtk.Button) -> None:
         self._sidebar_list.select_row(self._sidebar_rows[FilterView.ALL])
         self._active_view = FilterView.ALL
         self._custom_filter.changed(Gtk.FilterChange.DIFFERENT)
+        self._custom_sorter.changed(Gtk.SorterChange.DIFFERENT)
+        self._refresh_all_visible_rows()
         self._update_badges_and_context()
         self._update_list_status_label()
 
@@ -691,6 +858,13 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         self._btn_install.add_css_class("suggested-action")
         self._btn_install.connect("clicked", lambda _b: self._act_on_selected("install"))
 
+        self._btn_upgrade = Gtk.Button(label="Upgrade")
+        self._btn_upgrade.add_css_class("suggested-action")
+        self._btn_upgrade.set_tooltip_text(
+            "Upgrade this package and its dependencies (xbps-install -u)"
+        )
+        self._btn_upgrade.connect("clicked", lambda _b: self._act_on_selected("upgrade-pkg"))
+
         self._btn_remove = Gtk.Button(label="Remove")
         self._btn_remove.add_css_class("destructive-action")
         self._btn_remove.connect("clicked", lambda _b: self._act_on_selected("remove"))
@@ -710,6 +884,7 @@ class VoidPkgWindow(Adw.ApplicationWindow):
 
         for btn in (
             self._btn_install,
+            self._btn_upgrade,
             self._btn_remove,
             self._btn_remove_rec,
             self._btn_reinstall,
@@ -997,7 +1172,7 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         self._log_view.scroll_mark_onscreen(mark)
 
     # ------------------------------------------------------------------
-    # Catalog Loading & Filtering
+    # Catalog Loading, Filtering & Sorting
     # ------------------------------------------------------------------
 
     def refresh_catalog(self) -> bool:
@@ -1030,6 +1205,8 @@ class VoidPkgWindow(Adw.ApplicationWindow):
             if q_act != QueueAction.NONE:
                 if q_act == QueueAction.INSTALL and rec["installed"]:
                     q_act = QueueAction.NONE
+                elif q_act == QueueAction.UPGRADE and not rec["update_version"]:
+                    q_act = QueueAction.NONE
                 elif q_act in (QueueAction.REMOVE, QueueAction.REMOVE_RECURSIVE) and not rec["installed"]:
                     q_act = QueueAction.NONE
                 else:
@@ -1051,6 +1228,10 @@ class VoidPkgWindow(Adw.ApplicationWindow):
             new_index[name] = idx
 
         self._queue = valid_queue
+        update_name_set = set(snapshot.update_names)
+        self._selected_updates = {
+            n for n in self._selected_updates if n in update_name_set
+        }
         self._items_by_name = new_by_name
         self._index_by_name = new_index
 
@@ -1068,7 +1249,19 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         }
         self._update_badges_and_context()
         self._custom_filter.changed(Gtk.FilterChange.DIFFERENT)
+        self._custom_sorter.changed(Gtk.SorterChange.DIFFERENT)
         self._update_list_status_label()
+
+        # Fetch build dates for upgradable packages in the background without blocking startup
+        if snapshot.update_names:
+            self._dates_request_seq += 1
+            req_id = self._dates_request_seq
+            self._backend.fetch_update_dates_async(
+                snapshot.update_names,
+                lambda dates, rid=req_id: GLib.idle_add(
+                    self._on_update_dates_loaded, dates, rid
+                ),
+            )
 
         if snapshot.errors:
             self._append_log("[VoidPkg Warning] " + " | ".join(snapshot.errors) + "\n")
@@ -1076,6 +1269,32 @@ class VoidPkgWindow(Adw.ApplicationWindow):
 
         if self._selected_name and self._selected_name in self._items_by_name:
             self._load_details_for(self._items_by_name[self._selected_name])
+
+        return False
+
+    def _on_update_dates_loaded(
+        self,
+        dates: Dict[str, Tuple[str, int]],
+        req_id: int,
+    ) -> bool:
+        if req_id != self._dates_request_seq or not dates:
+            return False
+
+        for name, (short_date, ts) in dates.items():
+            item = self._items_by_name.get(name)
+            if item is not None:
+                item.update_date = short_date
+                item.update_timestamp = ts
+                self._notify_item_updated(name)
+
+        if self._active_view == FilterView.UPDATES:
+            self._custom_sorter.changed(Gtk.SorterChange.DIFFERENT)
+        self._refresh_all_visible_rows()
+
+        if self._selected_name and self._selected_name in dates:
+            sel = self._items_by_name.get(self._selected_name)
+            if sel is not None:
+                self._det_ver_lbl.set_text(sel.version_display)
 
         return False
 
@@ -1100,6 +1319,47 @@ class VoidPkgWindow(Adw.ApplicationWindow):
                 return False
         return True
 
+    def _sort_func(
+        self,
+        a: PackageItem,
+        b: PackageItem,
+        _user_data: object = None,
+    ) -> int:
+        if self._active_view == FilterView.UPDATES:
+            if self._updates_sort == UpdateSortOrder.LATEST:
+                if a.update_timestamp != b.update_timestamp:
+                    return (
+                        Gtk.Ordering.SMALLER
+                        if a.update_timestamp > b.update_timestamp
+                        else Gtk.Ordering.LARGER
+                    )
+            elif self._updates_sort == UpdateSortOrder.OLDEST:
+                # Known dates first (oldest -> newest), unknown (0) last
+                ta = a.update_timestamp if a.update_timestamp > 0 else 10**18
+                tb = b.update_timestamp if b.update_timestamp > 0 else 10**18
+                if ta != tb:
+                    return Gtk.Ordering.SMALLER if ta < tb else Gtk.Ordering.LARGER
+
+        if a.name_lower < b.name_lower:
+            return Gtk.Ordering.SMALLER
+        if a.name_lower > b.name_lower:
+            return Gtk.Ordering.LARGER
+        return Gtk.Ordering.EQUAL
+
+    def _on_updates_sort_changed(
+        self,
+        dropdown: Gtk.DropDown,
+        _pspec: object,
+    ) -> None:
+        idx = dropdown.get_selected()
+        if 0 <= idx < len(UPDATES_SORT_CHOICES):
+            mode = UPDATES_SORT_CHOICES[idx][0]
+            self._updates_sort = mode
+            app = self.get_application()
+            if app is not None and hasattr(app, "set_updates_sort"):
+                app.set_updates_sort(mode.value)
+            self._custom_sorter.changed(Gtk.SorterChange.DIFFERENT)
+
     def _on_sidebar_row_selected(
         self,
         _listbox: Gtk.ListBox,
@@ -1109,6 +1369,8 @@ class VoidPkgWindow(Adw.ApplicationWindow):
             return
         self._active_view = row._filter_view  # type: ignore[attr-defined]
         self._custom_filter.changed(Gtk.FilterChange.DIFFERENT)
+        self._custom_sorter.changed(Gtk.SorterChange.DIFFERENT)
+        self._refresh_all_visible_rows()
         self._update_badges_and_context()
         self._update_list_status_label()
 
@@ -1138,6 +1400,8 @@ class VoidPkgWindow(Adw.ApplicationWindow):
             self._list_status_lbl.set_text(f"{visible:,} packages")
             self._search_all_repos_btn.set_visible(False)
 
+        self._updates_sort_dropdown.set_visible(self._active_view == FilterView.UPDATES)
+
     def _update_badges_and_context(self) -> None:
         self._counts[FilterView.QUEUE.value] = len(self._queue)
         for view, badge in self._sidebar_badges.items():
@@ -1156,11 +1420,36 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         self._sidebar_apply_queue_btn.set_label(f"Apply Queue ({queue_cnt})")
 
         self._context_secondary_btn.set_visible(False)
+        self._context_select_all_btn.set_visible(False)
+        self._context_upgrade_selected_btn.set_visible(False)
+        self._context_primary_btn.add_css_class("suggested-action")
+
         if self._active_view == FilterView.UPDATES and updates_cnt > 0:
-            self._context_label.set_text(
-                f"{updates_cnt} package update(s) available."
+            sel_cnt = len(self._selected_updates)
+            visible_updates = self._visible_update_names()
+            all_vis_selected = bool(visible_updates) and all(
+                n in self._selected_updates for n in visible_updates
             )
-            self._context_primary_btn.set_label("Upgrade System")
+            self._context_select_all_btn.set_label(
+                "Clear Selection" if all_vis_selected else "Select All"
+            )
+            self._context_select_all_btn.set_visible(True)
+
+            if sel_cnt > 0:
+                self._context_label.set_text(
+                    f"{sel_cnt} of {updates_cnt} update(s) selected."
+                )
+                self._context_upgrade_selected_btn.set_label(
+                    f"Upgrade Selected ({sel_cnt})"
+                )
+                self._context_upgrade_selected_btn.set_visible(True)
+                self._context_primary_btn.set_label("Upgrade All")
+                self._context_primary_btn.remove_css_class("suggested-action")
+            else:
+                self._context_label.set_text(
+                    f"{updates_cnt} package update(s) available."
+                )
+                self._context_primary_btn.set_label("Upgrade System")
             self._context_bar.set_visible(True)
         elif self._active_view == FilterView.ORPHANS and orphans_cnt > 0:
             self._context_label.set_text(
@@ -1212,6 +1501,19 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         self._run_dry_run_then_execute(
             title=title,
             steps=[("install", pkgs)],
+            clear_queue_on_success=False,
+        )
+
+    def _upgrade_packages(self, pkgs: List[str]) -> None:
+        if not pkgs or self._backend.is_busy:
+            return
+        if len(pkgs) == 1:
+            title = f"Upgrade {pkgs[0]} and Dependencies?"
+        else:
+            title = f"Upgrade {len(pkgs)} Packages and Dependencies?"
+        self._run_dry_run_then_execute(
+            title=title,
+            steps=[("upgrade-pkg", pkgs)],
             clear_queue_on_success=False,
         )
 
@@ -1283,6 +1585,9 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         busy = self._backend.is_busy
         self._btn_install.set_visible(not item.installed)
         self._btn_install.set_sensitive(not busy)
+
+        self._btn_upgrade.set_visible(item.installed and item.has_update)
+        self._btn_upgrade.set_sensitive(not busy)
 
         self._btn_remove.set_visible(item.installed)
         self._btn_remove.set_sensitive(not busy)
@@ -1389,10 +1694,11 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         self._sidebar_list.select_row(self._sidebar_rows[FilterView.ALL])
         self._active_view = FilterView.ALL
         self._custom_filter.changed(Gtk.FilterChange.DIFFERENT)
+        self._custom_sorter.changed(Gtk.SorterChange.DIFFERENT)
 
-        n_items = self._filter_model.get_n_items()
+        n_items = self._selection_model.get_n_items()
         for pos in range(n_items):
-            item: PackageItem = self._filter_model.get_item(pos)
+            item: PackageItem = self._selection_model.get_item(pos)
             if item.name == pkg_name:
                 self._selection_model.set_selected(pos)
                 self._list_view.scroll_to(pos, Gtk.ListScrollFlags.FOCUS, None)
@@ -1410,10 +1716,18 @@ class VoidPkgWindow(Adw.ApplicationWindow):
             return
 
         if btn.get_active():
-            action = QueueAction.REMOVE if item.installed else QueueAction.INSTALL
+            if not item.installed:
+                action = QueueAction.INSTALL
+                label = "install"
+            elif item.has_update:
+                action = QueueAction.UPGRADE
+                label = "upgrade"
+            else:
+                action = QueueAction.REMOVE
+                label = "remove"
             self._queue[item.name] = action
             item.queued_action = action.value
-            self._show_toast(f"Queued {item.name} for {action.value}.")
+            self._show_toast(f"Queued {item.name} for {label}.")
         else:
             self._queue.pop(item.name, None)
             item.queued_action = ""
@@ -1451,6 +1765,7 @@ class VoidPkgWindow(Adw.ApplicationWindow):
             grouped.setdefault(action.value, []).append(name)
 
         order = [
+            QueueAction.UPGRADE.value,
             QueueAction.INSTALL.value,
             QueueAction.REINSTALL.value,
             QueueAction.REMOVE.value,
@@ -1483,6 +1798,7 @@ class VoidPkgWindow(Adw.ApplicationWindow):
         pkg = self._selected_name
         titles = {
             "install": f"Install {pkg}?",
+            "upgrade-pkg": f"Upgrade {pkg} and Dependencies?",
             "reinstall": f"Reinstall {pkg}?",
             "remove": f"Remove {pkg}?",
             "remove-recursive": f"Remove {pkg} Recursively?",
@@ -1614,6 +1930,7 @@ class VoidPkgWindow(Adw.ApplicationWindow):
     def _set_action_buttons_sensitive(self, sensitive: bool) -> None:
         for btn in (
             self._btn_install,
+            self._btn_upgrade,
             self._btn_remove,
             self._btn_remove_rec,
             self._btn_reinstall,
@@ -1622,8 +1939,11 @@ class VoidPkgWindow(Adw.ApplicationWindow):
             self._sidebar_upgrade_btn,
             self._sidebar_apply_queue_btn,
             self._context_primary_btn,
+            self._context_upgrade_selected_btn,
+            self._context_select_all_btn,
         ):
             btn.set_sensitive(sensitive)
+        self._refresh_all_visible_rows()
 
     # ------------------------------------------------------------------
     # Maintenance Menu Handlers

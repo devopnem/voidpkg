@@ -20,9 +20,16 @@ class FilterView(str, Enum):
     QUEUE = "queue"
 
 
+class UpdateSortOrder(str, Enum):
+    LATEST = "latest"
+    OLDEST = "oldest"
+    NAME = "name"
+
+
 class QueueAction(str, Enum):
     NONE = ""
     INSTALL = "install"
+    UPGRADE = "upgrade-pkg"
     REMOVE = "remove"
     REMOVE_RECURSIVE = "remove-recursive"
     REINSTALL = "reinstall"
@@ -43,6 +50,8 @@ class PackageItem(GObject.Object):
         orphan: bool = False,
         held: bool = False,
         update_version: str = "",
+        update_date: str = "",
+        update_timestamp: int = 0,
         queued_action: str = "",
     ) -> None:
         super().__init__()
@@ -54,6 +63,8 @@ class PackageItem(GObject.Object):
         self.orphan: bool = orphan
         self.held: bool = held
         self.update_version: str = update_version
+        self.update_date: str = update_date
+        self.update_timestamp: int = update_timestamp
         self.queued_action: str = queued_action
 
         # Pre-computed lowercase fields for sub-5ms in-memory filtering
@@ -71,7 +82,10 @@ class PackageItem(GObject.Object):
     @property
     def version_display(self) -> str:
         if self.update_version:
-            return f"{self.version} \u2192 {self.update_version}"
+            base = f"{self.version} \u2192 {self.update_version}"
+            if self.update_date:
+                return f"{base}  \u00b7  {self.update_date}"
+            return base
         return self.version
 
     @property
@@ -79,6 +93,7 @@ class PackageItem(GObject.Object):
         if self.queued_action:
             labels = {
                 QueueAction.INSTALL.value: "Queued: Install",
+                QueueAction.UPGRADE.value: "Queued: Upgrade",
                 QueueAction.REMOVE.value: "Queued: Remove",
                 QueueAction.REMOVE_RECURSIVE.value: "Queued: Remove -R",
                 QueueAction.REINSTALL.value: "Queued: Reinstall",

@@ -23,6 +23,7 @@ ALLOWED_SUBCOMMANDS = frozenset(
         "remove",
         "remove-recursive",
         "upgrade",
+        "upgrade-pkg",
         "clean-orphans",
         "clean-cache",
         "hold",
@@ -39,6 +40,7 @@ REQUIRES_PACKAGES = frozenset(
         "reinstall",
         "remove",
         "remove-recursive",
+        "upgrade-pkg",
         "hold",
         "unhold",
     }
@@ -85,7 +87,6 @@ def validate_args(argv: Sequence[str]) -> tuple[str, List[str]]:
 def _find_xbps_bin(name: str) -> str:
     path = shutil.which(name)
     if not path:
-        # Void Linux standard paths
         for prefix in ("/usr/bin", "/bin", "/usr/sbin", "/sbin"):
             candidate = os.path.join(prefix, name)
             if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
@@ -156,6 +157,10 @@ def execute(subcmd: str, pkgs: List[str]) -> int:
     if subcmd == "reinstall":
         return _run_stream([xbps_install, "-yf", "--", *pkgs])
 
+    if subcmd == "upgrade-pkg":
+        # Upgrade specific package(s) along with their required dependencies
+        return _run_stream([xbps_install, "-yu", "--", *pkgs])
+
     if subcmd == "remove":
         return _run_stream([xbps_remove, "-y", "--", *pkgs])
 
@@ -163,12 +168,10 @@ def execute(subcmd: str, pkgs: List[str]) -> int:
         return _run_stream([xbps_remove, "-Ry", "--", *pkgs])
 
     if subcmd == "upgrade":
-        # Sync repositories first so self-update detection reflects latest repo index
         rc = _run_stream([xbps_install, "-S"])
         if rc != 0:
             return rc
 
-        # XBPS Self-Update Rule: upgrade xbps first if it is in the update list
         if _detect_xbps_self_update(xbps_install):
             print(
                 "[VoidPkg] XBPS update detected. Upgrading xbps before full system upgrade...",

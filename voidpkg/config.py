@@ -11,10 +11,19 @@ DEFAULT_FONT_SIZE = 14
 MIN_FONT_SIZE = 11
 MAX_FONT_SIZE = 24
 
+VALID_UPDATES_SORTS = ("latest", "oldest", "name")
+DEFAULT_UPDATES_SORT = "latest"
+
 
 def clamp_font_size(size: int) -> int:
     """Clamp font size to the supported range."""
     return max(MIN_FONT_SIZE, min(MAX_FONT_SIZE, int(size)))
+
+
+def normalize_updates_sort(mode: str) -> str:
+    """Normalize updates sort order to a supported value."""
+    val = str(mode).strip().lower()
+    return val if val in VALID_UPDATES_SORTS else DEFAULT_UPDATES_SORT
 
 
 def get_config_path() -> Path:
@@ -27,14 +36,21 @@ def get_config_path() -> Path:
 @dataclass
 class AppConfig:
     font_size: int = DEFAULT_FONT_SIZE
+    updates_sort: str = DEFAULT_UPDATES_SORT
 
     @classmethod
     def load(cls, path: Path | None = None) -> "AppConfig":
         cfg_path = path or get_config_path()
         try:
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and "font_size" in data:
-                return cls(font_size=clamp_font_size(int(data["font_size"])))
+            if isinstance(data, dict):
+                font_size = clamp_font_size(
+                    int(data.get("font_size", DEFAULT_FONT_SIZE))
+                )
+                updates_sort = normalize_updates_sort(
+                    data.get("updates_sort", DEFAULT_UPDATES_SORT)
+                )
+                return cls(font_size=font_size, updates_sort=updates_sort)
         except (OSError, ValueError, TypeError):
             pass
         return cls()

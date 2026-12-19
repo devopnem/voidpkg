@@ -2,17 +2,18 @@
 
 Fast, lightweight, native GTK4 / Libadwaita XBPS package manager for **Void Linux (`x86_64-musl`)** with GNOME.
 
-- **Version:** `1.1.0`
+- **Version:** `1.4.1`
 - **App ID:** `io.github.voidpkg.Manager`
 - **Binary:** `voidpkg`
 - **Privileged Helper:** `/usr/local/bin/voidpkg-helper` (via `pkexec` + Polkit)
 - **Dependencies:** Pure Python 3 standard library + Void Linux GNOME system packages (zero pip packages, zero Electron/WebKit, zero `systemd` or `PackageKit`).
 
-![VoidPkg screenshot](screenshot.png)
-
 ## Features
 
-- **Instant Virtualized Browsing:** Uses `Gtk.ListView` backed by `Gio.ListStore`, `Gtk.CustomFilter`, `Gtk.FilterListModel`, and `Gtk.SingleSelection` to browse and search all 15,000+ Void packages with zero lag.
+- **Instant Virtualized Browsing:** Uses `Gtk.ListView` backed by `Gio.ListStore`, `Gtk.CustomFilter`, `Gtk.FilterListModel`, `Gtk.SortListModel`, and `Gtk.SingleSelection` to browse and search all 15,000+ Void packages with zero lag.
+- **Select & Batch Update Packages:** Check individual packages (or click **Select All**) in the **Updates** view and click **Upgrade Selected (N)** to upgrade multiple chosen packages with their required dependencies in a single dry-run-previewed XBPS transaction.
+- **Single-Package Upgrade (with Dependencies):** Upgrade any individual upgradable package along with its required dependencies (`xbps-install -u <pkg>`) directly from its list row, detail pane, or batch queue—always previewed via an unprivileged dry-run dialog first.
+- **Updates Sorted by Latest Date:** In the **Updates** view, sort available updates by **Latest Date** (newest build date first), **Oldest Date**, or **Name (A–Z)** using the inline sort dropdown; update build dates are fetched asynchronously in the background and shown directly on each row.
 - **Search & Install Packages:** Install uninstalled packages directly from any list row, switch from any filtered tab to all repositories in one click, or open the dedicated **Install…** (`Ctrl+I`) dialog to search (in-memory or via live `xbps-query -Rs`) and install single or multiple packages together.
 - **Persistent Font Size Scaling:** Adjust app font size live (`11 px`–`24 px`) using the **Aa** HeaderBar menu or `Ctrl++` / `Ctrl+-` / `Ctrl+0`, saved automatically in `~/.config/voidpkg/config.json`.
 - **Concurrent Bulk Loading:** Fetches installed, manual, orphan, held, upgradable, and repository catalog data in parallel background threads and updates the UI via `GLib.idle_add()`.

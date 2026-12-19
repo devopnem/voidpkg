@@ -11,13 +11,16 @@ from pathlib import Path
 
 from voidpkg.config import (
     DEFAULT_FONT_SIZE,
+    DEFAULT_UPDATES_SORT,
     MAX_FONT_SIZE,
     MIN_FONT_SIZE,
     AppConfig,
     clamp_font_size,
+    normalize_updates_sort,
 )
 from voidpkg.parser import (
     format_bytes,
+    format_short_date,
     is_valid_pkgname,
     parse_dependency_list,
     parse_dry_run,
@@ -29,6 +32,7 @@ from voidpkg.parser import (
     parse_repositories,
     parse_size_to_bytes,
     parse_updates_dry_run,
+    parse_xbps_date,
     split_pkgver,
 )
 
@@ -236,23 +240,58 @@ state: installed
         self.assertEqual(format_bytes(2048, signed=True), "+2.0 KiB")
         self.assertEqual(format_bytes(-2048, signed=True), "-2.0 KiB")
 
+    def test_parse_xbps_date_and_ordering(self) -> None:
+        ts_old = parse_xbps_date("2026-12-10 08:15 UTC")
+        ts_mid = parse_xbps_date("2026-12-15 14:30:05 +0000")
+        ts_new = parse_xbps_date("2026-12-18 22:45 UTC")
+        ts_off = parse_xbps_date("2026-12-18 23:45 +0100")
+
+        self.assertGreater(ts_mid, ts_old)
+        self.assertGreater(ts_new, ts_mid)
+        self.assertEqual(ts_new, ts_off)
+        self.assertEqual(parse_xbps_date(""), 0)
+        self.assertEqual(parse_xbps_date("not-a-date"), 0)
+
+        self.assertEqual(format_short_date("2026-12-18 22:45 UTC"), "2026-12-18")
+        self.assertEqual(format_short_date(""), "")
+
+        # Verify sorting by latest date descending puts newest first
+        sample = [
+            ("alpha", ts_old),
+            ("zebra", ts_new),
+            ("middle", ts_mid),
+            ("unknown", 0),
+        ]
+        by_latest = sorted(sample, key=lambda x: (-x[1], x[0]))
+        self.assertEqual(
+            [name for name, _ in by_latest],
+            ["zebra", "middle", "alpha", "unknown"],
+        )
+
 
 class TestAppConfig(unittest.TestCase):
     def test_clamp_and_persistence(self) -> None:
         self.assertEqual(clamp_font_size(5), MIN_FONT_SIZE)
         self.assertEqual(clamp_font_size(99), MAX_FONT_SIZE)
         self.assertEqual(clamp_font_size(18), 18)
+        self.assertEqual(normalize_updates_sort("latest"), "latest")
+        self.assertEqual(normalize_updates_sort("oldest"), "oldest")
+        self.assertEqual(normalize_updates_sort("name"), "name")
+        self.assertEqual(normalize_updates_sort("invalid"), DEFAULT_UPDATES_SORT)
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg_file = Path(tmp) / "voidpkg" / "config.json"
             default_cfg = AppConfig.load(cfg_file)
             self.assertEqual(default_cfg.font_size, DEFAULT_FONT_SIZE)
+            self.assertEqual(default_cfg.updates_sort, DEFAULT_UPDATES_SORT)
 
             default_cfg.font_size = 18
+            default_cfg.updates_sort = "oldest"
             default_cfg.save(cfg_file)
 
             reloaded = AppConfig.load(cfg_file)
             self.assertEqual(reloaded.font_size, 18)
+            self.assertEqual(reloaded.updates_sort, "oldest")
 
 
 class TestHelperValidation(unittest.TestCase):
@@ -268,6 +307,14 @@ class TestHelperValidation(unittest.TestCase):
         self.assertEqual(self.helper.validate_args(["sync"]), ("sync", []))
         self.assertEqual(self.helper.validate_args(["clean-orphans"]), ("clean-orphans", []))
         self.assertEqual(self.helper.validate_args(["hold", "linux6.6"]), ("hold", ["linux6.6"]))
+        self.assertEqual(
+            self.helper.validate_args(["upgrade-pkg", "firefox"]),
+            ("upgrade-pkg", ["firefox"]),
+        )
+        self.assertEqual(
+            self.helper.validate_args(["upgrade-pkg", "gtk+3-devel", "python3-gobject"]),
+            ("upgrade-pkg", ["gtk+3-devel", "python3-gobject"]),
+        )
 
     def test_rejects_unsafe_arguments(self) -> None:
         bad_cases = [
@@ -280,6 +327,9 @@ class TestHelperValidation(unittest.TestCase):
             ["remove", "pkg$(whoami)"],
             ["install", "pkg|cat"],
             ["hold", "../etc/shadow"],
+            ["upgrade-pkg"],
+            ["upgrade-pkg", "--force"],
+            ["upgrade-pkg", "firefox;id"],
         ]
         for argv in bad_cases:
             with self.subTest(argv=argv):

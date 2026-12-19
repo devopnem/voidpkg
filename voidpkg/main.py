@@ -1,4 +1,4 @@
-"""Application entry point, Adwaita styling, and live font-size scaling for VoidPkg."""
+"""Application entry point, Adwaita styling, and persistent settings for VoidPkg."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ gi.require_version("Gdk", "4.0")
 from gi.repository import Adw, Gdk, Gio, Gtk
 
 from voidpkg import APP_ID
-from voidpkg.config import AppConfig, clamp_font_size
+from voidpkg.config import AppConfig, clamp_font_size, normalize_updates_sort
 from voidpkg.window import VoidPkgWindow
 
 APP_CSS = """
@@ -143,7 +143,7 @@ window, dialog, popover {{
 
 
 class VoidPkgApplication(Adw.Application):
-    """Main Adw.Application instance with system theme and persistent font scaling."""
+    """Main Adw.Application instance with system theme and persistent settings."""
 
     def __init__(self) -> None:
         super().__init__(
@@ -164,6 +164,16 @@ class VoidPkgApplication(Adw.Application):
         self._config.save()
         self._apply_font_css(clamped)
         return clamped
+
+    @property
+    def updates_sort(self) -> str:
+        return self._config.updates_sort
+
+    def set_updates_sort(self, mode: str) -> str:
+        normalized = normalize_updates_sort(mode)
+        self._config.updates_sort = normalized
+        self._config.save()
+        return normalized
 
     def _apply_font_css(self, size: int) -> None:
         if self._font_css_provider is not None:
